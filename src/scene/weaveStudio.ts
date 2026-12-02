@@ -6,17 +6,16 @@
  * a studio, fills the Geometry tab with its source picker (and the Look tab with
  * a pattern picker), then calls `start(providers)`; the studio owns the rest.
  *
- *   width field → analyze → generate → smooth → selvedge → width → clip → tubes
+ * The studio is UI + rendering only. All path computation lives behind
+ * `src/pipeline.ts` (`buildFabric` / `buildFabricBorder`); the studio's sliders
+ * are just the pipeline's options, and its job is to hand the finished paths to
+ * the tube/line builders and the scene.
  *
- * The studio owns the **width field** (`weave/width.ts`) because width is a Look
- * decision: the base radius, how far it follows the local cell size (the Conformal
- * control), and the geometry's own metric taper all compose into one field. That
- * field is handed to `analyze` as the fabric context, so the patterns size their
- * over/under lift from the same numbers the tube sweep uses — widen the yarn and
- * the crossings deepen to match instead of interpenetrating.
- *
- * The border is built from the geometry (`output/border.ts`) as ordinary strands,
- * so it renders and exports through the same path as the fabric.
+ * The border is built as ordinary strands, so it renders and exports through the
+ * same path as the fabric. Two kinds, and they are genuinely different objects:
+ * the **plain** ring (`weave/border.ts`) is derived from the geometry and lies
+ * inset under the cloth, while the **woven** cord (`weave/wovenBorder.ts`) is
+ * derived from the selvedge turns and dips through each arch in the row.
  */
 
 import * as THREE from 'three';
@@ -27,19 +26,13 @@ import { ControlPanel, Tab } from './panel.ts';
 import { addPathTraceControl } from './pathTraceToggle.ts';
 import { addScreenshotControl, addThumbnailControl } from './screenshot.ts';
 import { attachPermalink } from './permalink.ts';
-import { analyze } from '../weave/routing/analyze.ts';
-import { generateStrands } from '../weave/generateStrands.ts';
-import { applyWidth } from '../weave/radius.ts';
-import { buildWidthField } from '../weave/width.ts';
-import { smoothStrands } from '../weave/smooth.ts';
-import { joinSelvedges } from '../weave/selvedge.ts';
+import { buildFabric, buildFabricBorder, type Fabric } from '../pipeline.ts';
+import type { SolveReport } from '../relax/index.ts';
 import { makeStrandTubes } from '../output/tubes.ts';
 import { makeStrandLines } from '../output/lines.ts';
 import { removeStrandGroup } from '../output/cleanup.ts';
-import { buildBorder } from '../output/border.ts';
 import { exportTubesOBJ, exportCurvesOBJ } from '../output/obj.ts';
 import { downloadOBJ } from '../io.ts';
-import { clipStrands, type ClipCan } from '../weave/clip.ts';
 import type { Geometry } from '../geometry/types.ts';
 import type { Pattern, WeaveResult } from '../weave/types.ts';
 
@@ -99,17 +92,23 @@ export function createWeaveStudio(opts: WeaveStudioOptions = {}): WeaveStudio {
   let tubeRadius = 0.012;
   let conformal = 0;
   let clearance = 0.15;
+  let relaxSubsteps = 0; // 0 = relaxation off, and `src/relax/` never runs
+  let relaxSlack = 1;
+  let relaxSurfacePull = 0.5;
   let selvedge = 0.6; // on by default — a cut edge is the thing it fixes
   let plies = 1;
   let plyTwist = 4;
   let showTubes = true;
   let smoothing = 0;
   let showBorder = true;
+  let borderStyle = 'plain';
   let borderWidth = 0.06;
   let borderInset = 0.1;
+  let borderWeave = 1; // just enough to clear what it crosses — a frame is stiff
   let group: THREE.Group | null = null;
   let borderGroup: THREE.Group | null = null;
   let providers: StudioProviders | null = null;
+  let lastRelax: SolveReport | null = null;
 
   const panel = new ControlPanel({ title: 'Knit' });
   const geometryTab = panel.tab('Geometry');
@@ -120,24 +119,24 @@ export function createWeaveStudio(opts: WeaveStudioOptions = {}): WeaveStudio {
     materials: tubeMaterials, tubeRadius, plies, plyTwist,
   });
 
-  function buildResult(geometry: Geometry): WeaveResult {
-    const pattern = providers!.pattern();
-    const width = buildWidthField(geometry, { baseRadius: tubeRadius, conformal });
-    const analysis = analyze(geometry, pattern, { width, clearance });
-    let result = generateStrands(analysis, pattern, providers!.options());
-    result = smoothStrands(result, smoothing);
-    // Before the width pass: a turn is drawn from the strands' own endpoints, and
-    // its points then pick up the field like everything else.
-    if (selvedge > 0) result = joinSelvedges(result, analysis, { bulge: selvedge });
-    result = applyWidth(result, width);
-    const clip = geometry.meta?.clip as ClipCan | undefined;
-    if (clip) result = clipStrands(result, clip);
-    return result;
+  function build(geometry: Geometry): Fabric {
+    const fabric = buildFabric(geometry, providers!.pattern(), {
+      patternOptions: providers!.options(),
+      baseRadius: tubeRadius, conformal, clearance, smoothing, selvedge,
+      relax: relaxSubsteps > 0
+        ? { substeps: relaxSubsteps, slack: relaxSlack, surfacePull: relaxSurfacePull }
+        : null,
+    });
+    lastRelax = fabric.relax;
+    return fabric;
   }
 
-  function borderResult(geometry: Geometry): WeaveResult | null {
+  function borderResult(fabric: Fabric): WeaveResult | null {
     if (!showBorder) return null;
-    return buildBorder(geometry, { inset: borderInset });
+    return buildFabricBorder(fabric, {
+      style: borderStyle === 'woven' ? 'woven' : 'plain',
+      railRadius: borderWidth, inset: borderInset, weave: borderWeave,
+    });
   }
 
   function clearBorder(): void {
@@ -153,13 +152,13 @@ export function createWeaveStudio(opts: WeaveStudioOptions = {}): WeaveStudio {
     const geometry = providers.geometry();
     if (!geometry) return;
 
-    const result = buildResult(geometry);
+    const fabric = build(geometry);
     group = showTubes
-      ? makeStrandTubes(result, tubeOptions())
-      : makeStrandLines(result, { materials: lineMaterials });
+      ? makeStrandTubes(fabric.result, tubeOptions())
+      : makeStrandLines(fabric.result, { materials: lineMaterials });
     app.scene.add(group);
 
-    const border = borderResult(geometry);
+    const border = borderResult(fabric);
     if (border) {
       borderGroup = showTubes
         ? makeStrandTubes(border, { materials: borderMaterial, tubeRadius: borderWidth, radialSegments: 12 })
@@ -185,6 +184,24 @@ export function createWeaveStudio(opts: WeaveStudioOptions = {}): WeaveStudio {
       (v) => { smoothing = v; rebuild(); });
     lookTab.slider('Selvedge', { min: 0, max: 1.5, step: 0.05, value: selvedge },
       (v) => { selvedge = v; rebuild(); });
+    // Relaxation. At 0 the pass never runs; the readout reports what the last
+    // solve cost and whether it actually resolved anything.
+    const relaxReadout = lookTab.button('Relax: off', () => { /* readout only */ });
+    relaxReadout.el.disabled = true;
+    const showRelax = (): void => {
+      relaxReadout.setLabel(
+        !lastRelax ? 'Relax: off'
+          : !lastRelax.finite ? 'Relax: diverged (discarded)'
+          : `Relax: ${lastRelax.ms}ms · ${lastRelax.contacts} contacts · ` +
+            `overlap ${(lastRelax.initialPenetration * 1000).toFixed(1)}→${(lastRelax.penetration * 1000).toFixed(1)}mm`,
+      );
+    };
+    lookTab.slider('Relax', { min: 0, max: 24, step: 1, value: relaxSubsteps },
+      (v) => { relaxSubsteps = v; rebuild(); showRelax(); });
+    lookTab.slider('Slack', { min: 0.85, max: 1.25, step: 0.01, value: relaxSlack },
+      (v) => { relaxSlack = v; rebuild(); showRelax(); });
+    lookTab.slider('Surface Pull', { min: 0, max: 1, step: 0.01, value: relaxSurfacePull },
+      (v) => { relaxSurfacePull = v; rebuild(); showRelax(); });
     lookTab.slider('Plies', { min: 1, max: 4, step: 1, value: plies },
       (v) => { plies = v; rebuild(); });
     lookTab.slider('Ply Twist', { min: 0, max: 24, step: 0.5, value: plyTwist },
@@ -202,10 +219,18 @@ export function createWeaveStudio(opts: WeaveStudioOptions = {}): WeaveStudio {
       (v) => { for (const m of tubeMaterials) m.metalness = v; app.notifyMaterialsChanged(); });
     if (opts.border) {
       lookTab.toggle('Border', showBorder, (v) => { showBorder = v; rebuild(); });
+      // Plain reads Inset and ignores Weave; Woven the other way round — it is
+      // placed by the turns, so there is no inset for it to honour.
+      lookTab.dropdown('Border Style', {
+        options: [{ value: 'plain', label: 'Plain' }, { value: 'woven', label: 'Woven' }],
+        value: borderStyle,
+      }, (v) => { borderStyle = v; rebuild(); });
       lookTab.slider('Border Width', { min: 0.01, max: 0.3, step: 0.005, value: borderWidth },
         (v) => { borderWidth = v; rebuild(); });
       lookTab.slider('Border Inset', { min: 0, max: 0.6, step: 0.01, value: borderInset },
         (v) => { borderInset = v; rebuild(); });
+      lookTab.slider('Border Weave', { min: 0, max: 3, step: 0.05, value: borderWeave },
+        (v) => { borderWeave = v; rebuild(); });
       lookTab.color('Border Color', '#c9a24a', (hex) => {
         borderMaterial.color.set(hex);
         borderLineMaterial.color.set(hex);
@@ -224,8 +249,9 @@ export function createWeaveStudio(opts: WeaveStudioOptions = {}): WeaveStudio {
     renderTab.button('Export OBJ', () => {
       const geometry = providers!.geometry();
       if (!geometry) return;
-      const result = buildResult(geometry);
-      const border = borderResult(geometry);
+      const fabric = build(geometry);
+      const result = fabric.result;
+      const border = borderResult(fabric);
       if (showTubes) {
         // Fabric and border in one file — the border used to be built straight
         // into the scene as a torus, and so never reached the exporter.

@@ -15,16 +15,22 @@ from the demos themselves** (see `vite.config.ts`): any directory under `demos/`
 with a `main.ts` gets a card, titled and described by its own `index.html`
 (`<title>`, `<meta name="description">`, optional `<meta name="demo-featured">`).
 A demo's "Save Thumbnail" button (dev only) writes `public/thumbs/<demo>.jpg`,
-which the card then shows. Go directly to any demo if you prefer. They
-all share one studio scaffold (`src/scene/weaveStudio.ts`) — scene, materials, the
-Look/Render controls, and the rebuild pipeline — differing only in which geometry
-they show:
+which the card then shows. Go directly to any demo if you prefer.
 
+The demos divide into **showcases** — the ones you open to make a picture, all
+sharing one studio scaffold (`src/scene/weaveStudio.ts`: scene, materials, the
+Look/Render controls, the pipeline calls) and differing only in which geometry
+they show — and **labs**, instruments for verifying one feature at a time:
+
+- `/demos/showcase/` — Every registered surface (revolution, minimal,
+  non-orientable, hyperbolic) in one studio, with the full look controls,
+  borders, relaxation, and OBJ export.
+- `/demos/mesh/` — Load any OBJ and knit it; the cell type is read off the mesh.
 - `/demos/hyperbolic/` — Triangle tilings of the Poincaré disk. Metric-tapered tubes (thick centre → thin boundary) and a disk border with its own width / inset / colour.
 - `/demos/3-sphere/` — Clifford and Hopf tori in S³, stereographically projected; tube width follows the stereographic metric (fattens outward).
-- `/demos/surfaces/` — A gallery of ordinary surfaces (revolution + parametric), quad or triangle fabric.
-- `/demos/quad-obj/` and `/demos/tri-obj/` — Load and knit your own quad or triangle mesh.
-- `/demos/tile/` — Fundamental-domain inspector: one triangle with its weave and the **ports** each pattern declares; toggle the tiling to see how it repeats.
+- `/demos/tile-lab/` — One cell up close: the weave and the **ports** each pattern declares; toggle the tiling to see how it repeats.
+- `/demos/border-lab/` — Edge finishing, one feature per control: the Selvedge slider closes loose ends into arches, Show Turns marks every arch in green, Border picks none / plain ring / woven cord, and Settle runs the tension solve (pin the fabric for the production solve, unpin for the joint one).
+- `/demos/relax-lab/` — The relaxation solver made visible: drawn yarn ghosted, every contact drawn as a red bar, the solve steppable — down to two linked rings.
 
 A geometry can carry its own **metric** as `radiusField` (hyperbolic `metricTaper`,
 S³ `stereographicTaper`) and a **`meta.diskRadius`** for the disk border — the studio
@@ -34,12 +40,16 @@ applies both automatically. Every control's value lives in the URL hash
 ## The pipeline
 
 ```
-Source → Geometry → Tile + Stitch → Sides → Pattern → Selvedge → Width → Output → Scene
-registry  cells +    ports → global  over/   curves,   boundary   per-    tubes    app,
-          cellType   strands         under   per type  turns      point   +border  ui
+Source → Geometry → Tile + Stitch → Sides → Pattern → Selvedge → Width → (Relax) → Output → Scene
+registry  cells +    ports → global  over/   curves,   boundary   per-    settle     tubes    app,
+          cellType   strands         under   per type  turns      point   (optional) +border  ui
 ```
 
-Each stage has a clear seam:
+Everything up to and including Relax is **path computation** — polylines with
+per-point radii (`WeaveResult`), no meshes, no materials — and is composed in one
+place, `src/pipeline.ts` (`buildFabric` / `buildFabricBorder`), so the library
+runs headless. Output and Scene are the rendering half. Each stage has a clear
+seam:
 
 - **Geometry** builds an explicit quad *or* triangle mesh from any source.
 - **Connectivity** is one model for every fabric: a pattern's **tile** declares *ports* on each cell edge + *arcs* pairing them, and the **stitcher** joins ports across shared edges purely by topology (twin half-edge + matching position) into continuous global strands. A thread weave is just the one-port-per-edge tile; chain mail is a closed-per-face tile; corner weaves are two-ports-per-edge.
@@ -80,11 +90,17 @@ Two different halves of "finish the edge":
   joined by a hairpin that bulges past the mesh edge. Cloth works this way — the
   weft turns at the edge and comes back on the next row — so a sheet that was
   hundreds of stubs becomes a few long boustrophedon threads.
-- **Border** is the rail (`output/border.ts`). It is produced as ordinary
+- **Border** is the rail (`weave/border.ts`). It is produced as ordinary
   strands, so it flows through the same tube builder as the fabric, gets the same
   rounded ends, and lands in OBJ exports. Any open mesh gets one from its
   boundary loops (offset inward along the surface); geometries that know better
   can declare `meta.diskRadius`, `meta.boundaryCurves`, or `meta.boundaryRings`.
+- **Woven border** (`weave/wovenBorder.ts`) is the other finish: instead of a
+  ring lying beside the fabric, a cord that follows the boundary and dips under
+  each selvedge arch and back over the gap after it — a rod through a row of
+  rings. It is built from the turns the selvedge pass reports (topology, never
+  proximity), so stretches of edge with no turns get a flat-running cord rather
+  than a hunt for something to thread.
 
 ### Yarn
 
@@ -123,9 +139,15 @@ src/
 │   ├── width.ts            WidthField: base × cell-scale^conformal × metric
 │   ├── clearance.ts        Crossing lift floored by the yarn's own thickness
 │   ├── selvedge.ts         Boundary strand ends → hairpin turnarounds
+│   ├── border.ts           Plain border ring: a smooth inset loop under the cloth
+│   ├── wovenBorder.ts      Woven border: a cord threaded through the fabric's edge
+│   ├── frames.ts           Rotation-minimizing (parallel-transport) frames on a polyline
+│   ├── ply.ts              Helical ply centrelines — the path half of "yarn"
 │   ├── resample.ts         Arc-length resampling / cumulative lengths
 │   └── splines.ts          Hermite / Catmull-Rom helpers
-├── output/        WeaveResult → tubes (variable radius, capped, plied) / lines / border / OBJ
+├── relax/         Optional settling pass (XPBD): WeaveResult → WeaveResult; see docs/relaxation.md
+├── pipeline.ts    The path pipeline in one place: buildFabric / buildFabricBorder (no rendering)
+├── output/        Paths → visuals: tube sweep (smooth or plied yarn), lines, OBJ export
 ├── scene/         App, weaveStudio (shared demo scaffold), ControlPanel, presets, path-trace + screenshot + thumbnail, paramPicker, permalink
 ├── params.ts      Shared ParamSpec (neutral, used by sources and patterns)
 └── io.ts          Browser IO (file picker, downloads)
@@ -189,7 +211,7 @@ Return bare `Vector3[]` for constant-radius tubes, or `StrandSample[]` (`{ posit
 
 ### Output layer
 
-`makeStrandTubes` sweeps a **variable-radius** tube along each strand using a parallel-transport (rotation-minimizing) frame with a closing-twist correction — honoring per-point radius from `WeaveResult.strandRadii`, falling back to `tubeRadius` — with rounded caps on open ends and optional plies. (Adapted from `threejs-demos`' `buildTubeGeometry`.) `makeStrandLines` is the fast curve preview; `border.ts` builds the edge rail as strands; `obj.ts` exports tube meshes or polylines (fabric **and** border).
+The output layer is rendering only — it never invents a path. `makeStrandTubes` sweeps a **variable-radius** tube along each strand using a parallel-transport (rotation-minimizing) frame (`weave/frames.ts`) with a closing-twist correction — honoring per-point radius from `WeaveResult.strandRadii`, falling back to `tubeRadius` — with rounded caps on open ends. With `plies > 1` it sweeps the helical centrelines from `weave/ply.ts` instead: the **yarn** finish, versus the plain **smooth tube**. (Adapted from `threejs-demos`' `buildTubeGeometry`.) `makeStrandLines` is the fast curve preview; `obj.ts` exports tube meshes or polylines (fabric **and** border).
 
 ### Scene layer
 
@@ -203,14 +225,17 @@ Return bare `Vector3[]` for constant-radius tubes, or `StrandSample[]` (`{ posit
 
 ## Roadmap (deferred)
 
-**Next, and the big one: yarn-level relaxation.** Everything above draws where a
-strand ideally goes; relaxation would let it settle — length constraints along
-each thread, contact repulsion between nearby samples, attraction to the surface
-— which is the difference between curves drawn on a surface and fabric. It also
-subsumes the clearance floor, since contacts would resolve themselves.
+**Yarn-level relaxation now exists** — see [docs/relaxation.md](docs/relaxation.md)
+and `/demos/relax-lab/`. Strands settle under length, bending, contact and surface
+constraints (XPBD), with the topology verified rather than assumed: linking
+numbers for rings, crossing signs for weaves, and a solve that breaks either is
+discarded. It runs in a Web Worker with progressive updates.
 
-Also deferred: a correct odd-valence over/under rule (3-phase / cyclic) for
+Still deferred: a correct odd-valence over/under rule (3-phase / cyclic) for
 non-bipartite triangle tilings · crossing-sign (writhe) link verification ·
+a crossing-graph relaxation model (one node per crossing plus a sliding
+coordinate — ~100× fewer degrees of freedom than relaxing every sample) · a
+single-cell relaxation driver with periodic boundary conditions ·
 triangle-OBJ import · breaking `scene/` into engine / render / ui · full
 conformal (Ricci-flow) reparameterization for even stitches on curved surfaces
 (`evenProfile` only handles surfaces of revolution).

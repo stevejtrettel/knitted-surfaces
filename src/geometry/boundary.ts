@@ -63,6 +63,47 @@ export function boundaryIndexLoops(mesh: ParsedMesh): number[][] {
   return loops;
 }
 
+/**
+ * In-surface direction into the mesh at each vertex of a boundary loop: for every
+ * boundary edge, the component of (face centroid − edge midpoint) across the edge,
+ * in the plane of the one face the edge belongs to; averaged at shared vertices.
+ * Taken from the face rather than from a normal cross-product so it stays correct
+ * on non-orientable meshes, where face winding does not agree across the surface.
+ * Negate for the outward direction — the two are used by the border ring (inset)
+ * and the woven border's frame, which is what keeps those two agreeing.
+ */
+export function boundaryInwardDirections(mesh: ParsedMesh, loop: number[]): Vector3[] {
+  // directed edge (a,b) → face centroid, for finding each boundary edge's face
+  const centroidOf = new Map<string, Vector3>();
+  for (const f of mesh.faces) {
+    const c = new Vector3();
+    for (const i of f) c.add(mesh.vertices[i]);
+    c.multiplyScalar(1 / f.length);
+    for (let i = 0; i < f.length; i++) centroidOf.set(`${f[i]},${f[(i + 1) % f.length]}`, c);
+  }
+
+  const m = loop.length;
+  const perEdge: Vector3[] = [];
+  for (let i = 0; i < m; i++) {
+    const a = loop[i], b = loop[(i + 1) % m];
+    const pa = mesh.vertices[a], pb = mesh.vertices[b];
+    const centroid = centroidOf.get(`${a},${b}`) ?? centroidOf.get(`${b},${a}`);
+    const mid = new Vector3().addVectors(pa, pb).multiplyScalar(0.5);
+    const dir = new Vector3().subVectors(pb, pa);
+    const inward = centroid ? new Vector3().subVectors(centroid, mid) : new Vector3();
+    if (dir.lengthSq() > 1e-20) {
+      dir.normalize();
+      inward.addScaledVector(dir, -inward.dot(dir)); // keep only the across-edge part
+    }
+    perEdge.push(inward.lengthSq() > 1e-20 ? inward.normalize() : new Vector3());
+  }
+
+  return loop.map((_, i) => {
+    const v = new Vector3().add(perEdge[(i - 1 + m) % m]).add(perEdge[i]);
+    return v.lengthSq() > 1e-20 ? v.normalize() : v;
+  });
+}
+
 /** A planar circle: centre, unit axis, radius. */
 export interface Circle { center: Vector3; normal: Vector3; radius: number; }
 

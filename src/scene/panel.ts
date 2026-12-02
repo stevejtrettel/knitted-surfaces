@@ -23,22 +23,30 @@ function injectStyles(): void {
   stylesInjected = true;
   const style = document.createElement('style');
   style.textContent = `
+    /* A tab can hold more controls than the window is tall (the Look tab, once a
+       pattern's own parameters are in it), so the panel is capped at the viewport
+       and the pages scroll inside it. Header and tab bar stay put. */
     .cp { position:fixed; top:12px; right:12px; width:248px; z-index:1000;
+      max-height:calc(100vh - 24px); display:flex; flex-direction:column;
       background:rgba(26,26,28,0.92); color:#e0e0e0; border:1px solid #3a3a3d;
       border-radius:10px; font-family:system-ui,sans-serif; font-size:12px;
       backdrop-filter:blur(8px); box-shadow:0 6px 24px rgba(0,0,0,0.4); overflow:hidden; }
-    .cp-header { display:flex; align-items:center; justify-content:space-between;
+    .cp-header { display:flex; align-items:center; justify-content:space-between; flex:0 0 auto;
       padding:9px 12px; cursor:pointer; user-select:none; border-bottom:1px solid #303033; }
     .cp-title { font-weight:600; letter-spacing:0.02em; }
     .cp-collapse { color:#888; font-size:11px; }
+    .cp-body { display:flex; flex-direction:column; min-height:0; }
     .cp.collapsed .cp-body { display:none; }
     .cp.collapsed .cp-header { border-bottom:none; }
-    .cp-tabs { display:flex; gap:2px; padding:6px 6px 0; }
+    .cp-tabs { display:flex; gap:2px; padding:6px 6px 0; flex:0 0 auto; }
     .cp-tab { flex:1; padding:6px 4px; text-align:center; cursor:pointer; color:#999;
       border-radius:6px 6px 0 0; transition:background 0.1s,color 0.1s; white-space:nowrap; }
     .cp-tab:hover { color:#ddd; }
     .cp-tab.active { color:#fff; background:#2c2c30; }
-    .cp-pages { padding:10px 12px 12px; }
+    .cp-pages { padding:10px 12px 12px; overflow-y:auto; min-height:0; overscroll-behavior:contain;
+      scrollbar-width:thin; scrollbar-color:#4a4a52 transparent; }
+    .cp-pages::-webkit-scrollbar { width:8px; }
+    .cp-pages::-webkit-scrollbar-thumb { background:#4a4a52; border-radius:4px; }
     .cp-page { display:none; flex-direction:column; gap:9px; }
     .cp-page.active { display:flex; }
     .cp-row { display:flex; align-items:center; gap:8px; }

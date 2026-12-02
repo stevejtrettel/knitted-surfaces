@@ -20,13 +20,16 @@ import type { Geometry } from '../src/geometry/types.ts';
 import { analyze } from '../src/weave/routing/analyze.ts';
 import { generateStrands } from '../src/weave/generateStrands.ts';
 import { weavePattern } from '../src/weave/patterns/weave.ts';
+import { quadPatterns } from '../src/weave/patterns/index.ts';
 import { triaxialWeavePattern } from '../src/weave/patterns/triaxialWeave.ts';
 import { buildWidthField, cellScaleField, constantWidth } from '../src/weave/width.ts';
 import { applyWidth } from '../src/weave/radius.ts';
-import { joinSelvedges } from '../src/weave/selvedge.ts';
+import { joinSelvedges, type SelvedgeTurn } from '../src/weave/selvedge.ts';
+import { buildWovenBorder } from '../src/weave/wovenBorder.ts';
 import { resampleByArcLength, arcLengths } from '../src/weave/resample.ts';
-import { buildBorder } from '../src/output/border.ts';
-import { buildSweptTube, plyCenterlines } from '../src/output/tubes.ts';
+import { buildBorder } from '../src/weave/border.ts';
+import { buildSweptTube } from '../src/output/tubes.ts';
+import { plyCenterlines } from '../src/weave/ply.ts';
 
 const N = 6;
 
@@ -166,6 +169,127 @@ test('selvedge turns join boundary ends into longer threads', () => {
   // Every joined pair was a pair of same-family ends.
   assert.equal(after.strandFamilies.length, after.strands.length);
   assert.equal(joinSelvedges(before, analysis, { bulge: 0 }), before, 'bulge 0 is a no-op');
+});
+
+test('the woven border threads every selvedge arch, leg-opposite', () => {
+  const geometry = flatGrid();
+  const analysis = analyze(geometry, weavePattern, { width: constantWidth(0.02), clearance: 0.15 });
+  const turns: SelvedgeTurn[] = [];
+  const fab = joinSelvedges(generateStrands(analysis, weavePattern, {}), analysis, { bulge: 0.6, turns });
+  assert.ok(turns.length >= 4, 'the sheet turns at its edges');
+  // The sheet spans [-2, 2]; a turn's apex is its outermost point, so it is past that.
+  for (const t of turns) assert.ok(Math.max(Math.abs(t.apex.x), Math.abs(t.apex.z)) > 1.999);
+
+  const woven = buildWovenBorder(geometry, turns, { railRadius: 0.02, fabric: fab });
+  assert.ok(woven);
+  assert.equal(woven.strands.length, 1, 'one cord per boundary loop');
+  assert.equal(woven.strandClosed[0], true);
+
+  const pts = woven.strands[0];
+  for (const p of pts) assert.ok(Number.isFinite(p.x + p.y + p.z));
+
+  // The spec, per ARCH rather than in aggregate: the cloth is the y = 0 plane,
+  // and threading an arch means the cord is on one side of it at the arch's
+  // first leg and the other side at its second — under, through the eye, over.
+  const liftNear = (q: Vector3): number => {
+    let best = Infinity, y = 0;
+    for (const p of pts) {
+      const d = p.distanceTo(q);
+      if (d < best) { best = d; y = p.y; }
+    }
+    return y;
+  };
+  for (const t of turns) {
+    const a = liftNear(t.ends[0]), b = liftNear(t.ends[1]);
+    assert.ok(Math.sign(a) !== Math.sign(b) && Math.abs(a) > 1e-4 && Math.abs(b) > 1e-4,
+      `arch at (${t.base.x.toFixed(2)}, ${t.base.z.toFixed(2)}) threaded (${a.toFixed(4)}, ${b.toFixed(4)})`);
+  }
+
+  // With no turns at all the binding still goes right the way round — but flat:
+  // it follows the fabric's edge in the cloth plane with nothing to weave over.
+  const flat = buildWovenBorder(geometry, [], { railRadius: 0.02, fabric: fab });
+  assert.ok(flat, 'a boundary always gets a cord');
+  let maxLift = 0;
+  for (const s of flat.strands) for (const p of s) maxLift = Math.max(maxLift, Math.abs(p.y));
+  assert.ok(maxLift < 1e-6, `turnless cord lies in the cloth plane (lift ${maxLift})`);
+});
+
+test('the cord weaves wherever there are turns, and lies flat elsewhere', () => {
+  // A stitch need not meet its boundary the same way all round: the loop stitch
+  // has strand ends — and therefore selvedge turns — on only two sides of a flat
+  // grid. The cord still goes right the way round (a binding that stops half way
+  // leaves the edge raw); it weaves through the sides that have arches and runs
+  // flat along the ones that don't, instead of hunting for something to thread.
+  for (const pattern of quadPatterns) {
+    const geometry = flatGrid(8);
+    const analysis = analyze(geometry, pattern, { width: constantWidth(0.012), clearance: 0.15 });
+    const turns: SelvedgeTurn[] = [];
+    const fab = joinSelvedges(generateStrands(analysis, pattern, {}), analysis, { bulge: 0.6, turns });
+    const woven = buildWovenBorder(geometry, turns, { railRadius: 0.025, fabric: fab });
+    assert.ok(woven, `${pattern.id}: no cord at all`);
+
+    // One closed loop round the square, not a cord broken into pieces.
+    assert.equal(woven.strands.length, 1, `${pattern.id}: should be one closed loop`);
+    assert.equal(woven.strandClosed[0], true, `${pattern.id}: should close`);
+
+    // The sheet spans [-2, 2] in the y = 0 plane. A side with arches must see
+    // the cord on both faces of the cloth; the cord must visit every side.
+    const sideOf = (x: number, z: number) =>
+      Math.abs(x) > Math.abs(z) ? (x > 0 ? '+x' : '-x') : (z > 0 ? '+z' : '-z');
+    const turnsOn: Record<string, number> = { '+z': 0, '-z': 0, '+x': 0, '-x': 0 };
+    for (const t of turns) turnsOn[sideOf(t.base.x, t.base.z)]++;
+    const sides: Record<string, { seen: boolean; up: boolean; down: boolean }> = {
+      '+z': { seen: false, up: false, down: false }, '-z': { seen: false, up: false, down: false },
+      '+x': { seen: false, up: false, down: false }, '-x': { seen: false, up: false, down: false },
+    };
+    for (const p of woven.strands[0]) {
+      const k = sideOf(p.x, p.z);
+      sides[k].seen = true;
+      if (p.y > 0.004) sides[k].up = true;
+      if (p.y < -0.004) sides[k].down = true;
+    }
+    for (const [k, v] of Object.entries(sides)) {
+      assert.ok(v.seen, `${pattern.id}: the cord never visits side ${k}`);
+      if (turnsOn[k] >= 2) {
+        assert.ok(v.up && v.down, `${pattern.id}: side ${k} has ${turnsOn[k]} turns but is not woven`);
+      }
+    }
+  }
+});
+
+test('the woven cord hugs the boundary and never jumps', () => {
+  // The two ways this went wrong, both of which look like a cord flung through
+  // space: chording between turns instead of following the edge, and a frame
+  // that flips sign mid-span so the lift snaps to the far side of the cloth.
+  const geometry = flatGrid(16);
+  const analysis = analyze(geometry, weavePattern, { width: constantWidth(0.012), clearance: 0.15 });
+  const turns: SelvedgeTurn[] = [];
+  const fab = joinSelvedges(generateStrands(analysis, weavePattern, {}), analysis, { bulge: 0.6, turns });
+
+  const rail = 0.025;
+  const woven = buildWovenBorder(geometry, turns, { railRadius: rail, fabric: fab });
+  assert.ok(woven);
+  // The default weave is 1 (bare clearance); the 1.3 here is deliberate headroom
+  // so the bound tests "never jumps", not the exact amplitude formula.
+  const swing = 1.3 * (rail + 0.012) * 1.25;
+
+  // The sheet is the square |x|,|z| = 2 in the y = 0 plane. Staying near the edge
+  // means staying near that square, within the swing plus a turn's own bulge.
+  for (const strand of woven.strands) {
+    for (const p of strand) {
+      const edge = Math.abs(Math.max(Math.abs(p.x), Math.abs(p.z)) - 2);
+      assert.ok(edge < 0.4, `cord ${edge.toFixed(3)} from the edge`);
+      assert.ok(Math.abs(p.y) <= swing + 1e-9, `lift ${p.y.toFixed(3)} exceeds the swing`);
+    }
+    // The lift may not flip sides in one step — that is the exact signature of a
+    // frame going ill-conditioned mid-span, and it used to jump the full swing.
+    // The step itself is bounded far below a turn spacing, which catches chording.
+    for (let i = 0; i < strand.length; i++) {
+      const a = strand[i], b = strand[(i + 1) % strand.length];
+      assert.ok(Math.abs(a.y - b.y) < swing, `lift jumped ${Math.abs(a.y - b.y).toFixed(3)} in one step`);
+      assert.ok(a.distanceTo(b) < 0.2, `step ${a.distanceTo(b).toFixed(3)} is chording`);
+    }
+  }
 });
 
 test('a closed surface has no selvedge and no border', () => {

@@ -24,6 +24,9 @@
  *
  * Runs on the finished curves, so it works for every pattern without any of them
  * knowing about it.
+ *
+ * Pass `opts.turns` and the pass also reports where each turn landed, which is
+ * what `weave/wovenBorder.ts` needs to thread a cord through the finished row.
  */
 
 import { Vector3 } from 'three';
@@ -40,6 +43,34 @@ export interface SelvedgeOptions {
   samples?: number;
   /** Reject pairs further apart than this multiple of the median turn. Default 3. */
   maxSpan?: number;
+  /**
+   * If given, every turn this pass makes is appended here. Collected rather than
+   * returned so the pass keeps its one-in-one-out `WeaveResult` shape; the only
+   * consumer is `weave/wovenBorder.ts`, which threads a cord over and under the
+   * finished row of turns. Nothing about the turns themselves changes.
+   */
+  turns?: SelvedgeTurn[];
+}
+
+/** Where one selvedge turn ended up, for anything that wants to lie across it. */
+export interface SelvedgeTurn {
+  /** Midpoint of the two joined ends — on the mesh boundary, so it locates the turn. */
+  base: Vector3;
+  /** The turn's outermost point: the hairpin's own midpoint. */
+  apex: Vector3;
+  /**
+   * The two joined ends, both on the mesh boundary — the arch's legs.
+   *
+   * A turn is not a point: it is an arch a cell or two wide, and its top runs
+   * *parallel* to the boundary. Anything meaning to cross it has to cross the
+   * legs, which is the only part of it running across the boundary, so a cord
+   * threading the row needs the span and not just the midpoint.
+   */
+  ends: [Vector3, Vector3];
+  /** Unit in-plane direction out of the cloth here. */
+  outward: Vector3;
+  /** Yarn radius at the turn, so a cord crossing it knows what to clear. */
+  radius: number;
 }
 
 /** One end of an open strand that sits on the mesh boundary. */
@@ -194,6 +225,33 @@ export function joinSelvedges(
     return r && Number.isFinite(r[j]) ? r[j] : null;
   };
 
+  /**
+   * One turn from `a` to `b`, recorded on the way out. A turn spans about one
+   * cell, but never less than the yarn needs to fold back on itself without
+   * pinching — hence the `2 * r` floor, where `r` is the width field at the turn
+   * (the strand's own radius is usually still unset at this point in the
+   * pipeline, since `applyWidth` runs after us).
+   */
+  const turnTo = (a: End, b: End, carried: number): Vector3[] => {
+    const gap = a.point.distanceTo(b.point);
+    const base = new Vector3().addVectors(a.point, b.point).multiplyScalar(0.5);
+    const r = Math.max(carried, analysis.fabric.width(base));
+    const height = opts.bulge * Math.max(0.5 * gap, 2 * r);
+
+    if (opts.turns) {
+      // The cubic evaluated at t = ½ is exactly (a+b)/2 + (3/8)·height·(oa+ob).
+      const sum = new Vector3().addVectors(a.outward, b.outward);
+      const apex = base.clone().addScaledVector(sum, 0.375 * height);
+      const outward = sum.lengthSq() > 1e-20 ? sum.normalize() : a.outward.clone();
+      opts.turns.push({
+        base: base.clone(), apex, outward, radius: r,
+        ends: [a.point.clone(), b.point.clone()],
+      });
+    }
+
+    return hairpin(a, b, height, samples);
+  };
+
   const walk = (entry: number): void => {
     const pts: Vector3[] = [];
     const radii: number[] = [];
@@ -213,11 +271,8 @@ export function joinSelvedges(
       // Bridge from the previous piece with a hairpin over the mesh edge.
       if (pts.length > 0) {
         const prevEnd = ends.get(partner.get(cursor)!)!;
-        const gap = prevEnd.point.distanceTo(at.point);
         const r = radii.length > 0 ? radii[radii.length - 1] : 0;
-        const height = opts.bulge * Math.max(0.5 * gap, 2 * r);
-        const bridge = hairpin(prevEnd, at, height, samples);
-        for (const p of bridge) {
+        for (const p of turnTo(prevEnd, at, r)) {
           pts.push(p);
           radii.push(r);
         }
@@ -236,11 +291,8 @@ export function joinSelvedges(
       if (used[next >> 1]) {
         // Back to where the chain started: close it with one more turn.
         if (next === entry) {
-          const a = ends.get(exit)!;
-          const b = ends.get(entry)!;
-          const gap = a.point.distanceTo(b.point);
           const r = radii[radii.length - 1] ?? 0;
-          for (const p of hairpin(a, b, opts.bulge * Math.max(0.5 * gap, 2 * r), samples)) {
+          for (const p of turnTo(ends.get(exit)!, ends.get(entry)!, r)) {
             pts.push(p);
             radii.push(r);
           }

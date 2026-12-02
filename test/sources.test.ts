@@ -7,6 +7,10 @@
  * you happen to have open still looks perfect. This walks the whole matrix
  * head-first at low resolution and demands only that nothing throws and every
  * point that comes out is a real number.
+ *
+ * It runs the REAL pipeline — `buildFabric` / `buildFabricBorder`, the same two
+ * calls the studio makes — rather than re-composing the stages by hand, so a
+ * pipeline reordering is exercised here and not just in the browser.
  */
 
 import { test } from 'node:test';
@@ -15,13 +19,7 @@ import assert from 'node:assert/strict';
 import { sources } from '../src/geometry/sources/index.ts';
 import { patternsFor } from '../src/weave/patterns/index.ts';
 import { defaultParams } from '../src/params.ts';
-import { analyze } from '../src/weave/routing/analyze.ts';
-import { generateStrands } from '../src/weave/generateStrands.ts';
-import { smoothStrands } from '../src/weave/smooth.ts';
-import { joinSelvedges } from '../src/weave/selvedge.ts';
-import { applyWidth } from '../src/weave/radius.ts';
-import { buildWidthField } from '../src/weave/width.ts';
-import { buildBorder } from '../src/output/border.ts';
+import { buildFabric, buildFabricBorder } from '../src/pipeline.ts';
 import { makeStrandTubes } from '../src/output/tubes.ts';
 import { MeshBasicMaterial } from 'three';
 
@@ -38,13 +36,12 @@ for (const source of sources) {
       const geometry = source.build(coarseOptions(defaultParams(source.params)));
       assert.ok(geometry.mesh.faces.length > 0, 'source builds a mesh');
 
-      const width = buildWidthField(geometry, { baseRadius: 0.02, conformal: 0.5 });
-      const analysis = analyze(geometry, pattern, { width, clearance: 0.15 });
-
-      let result = generateStrands(analysis, pattern, defaultParams(pattern.params));
-      result = smoothStrands(result, 2);
-      result = joinSelvedges(result, analysis, { bulge: 0.6 });
-      result = applyWidth(result, width);
+      const fabric = buildFabric(geometry, pattern, {
+        patternOptions: defaultParams(pattern.params),
+        baseRadius: 0.02, conformal: 0.5, clearance: 0.15,
+        smoothing: 2, selvedge: 0.6,
+      });
+      const result = fabric.result;
 
       for (let i = 0; i < result.strands.length; i++) {
         for (const p of result.strands[i]) {
@@ -63,7 +60,16 @@ for (const source of sources) {
         assert.ok(position && position.count > 0, 'tubes have vertices');
       }
 
-      buildBorder(geometry, { inset: 0.05 }); // must not throw for any source
+      // Both border finishes must not throw for any source — and every point of
+      // whatever they produce has to be real (the woven cord leans on
+      // nearest-point projection onto the boundary loops, which is where a
+      // degenerate mesh would show up).
+      for (const style of ['plain', 'woven'] as const) {
+        const border = buildFabricBorder(fabric, { style, railRadius: 0.02, inset: 0.05 });
+        for (const strand of border?.strands ?? []) {
+          for (const p of strand) assert.ok(Number.isFinite(p.x + p.y + p.z), `finite ${style} border point`);
+        }
+      }
     });
   }
 }

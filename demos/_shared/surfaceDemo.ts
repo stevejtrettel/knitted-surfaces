@@ -13,7 +13,7 @@ import { buildPatternControls, type PatternControls } from '@/weave/patterns/ind
 import type { CellType } from '@/geometry/types.ts';
 import type { SourceGroup } from '@/geometry/sources/types.ts';
 
-export function surfaceDemo(opts: { group: SourceGroup; defaultSource: string }): void {
+export function surfaceDemo(opts: { group?: SourceGroup; defaultSource: string }): void {
   const studio = createWeaveStudio({ border: true });
   let cellType: CellType = 'quad';
 
