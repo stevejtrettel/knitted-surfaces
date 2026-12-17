@@ -25,11 +25,11 @@ export type Finish = 'enamel' | 'metal' | 'yarn';
 /** An ink as OKLCH [L, C, h]. */
 export type Ink = [number, number, number];
 
-/** The house inks for strands: steel blue, vermilion, ochre. */
+/** The house inks for strands: indigo, copper, verdigris (a metal and its patina). */
 export const INKS: Ink[] = [
-  [0.47, 0.16, 256],
-  [0.58, 0.19, 33],
-  [0.72, 0.15, 75],
+  [0.40, 0.09, 250],   // indigo
+  [0.56, 0.12, 45],    // copper
+  [0.62, 0.08, 175],   // verdigris
 ];
 
 /**
